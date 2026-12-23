@@ -1,35 +1,45 @@
-#include "AIInferenceEngine.hpp"
+#include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <vector>
-#include <chrono>
-#include <iomanip>
+
+#include "ReluMultiplyEngine.hpp"
+
+// Demo: emits a scalar SSE kernel at runtime into a W^X page and checks
+// its output against the plain C++ reference.
 int main() {
-    std::cout << "==================================================\n";
-    std::cout << "  SovereignAI-JIT Bare-Metal Inference Engine     \n";
-    std::cout << "==================================================\n\n";
+    std::cout << "SovereignAI-JIT — experimental x86-64 JIT kernel emitter\n";
+    std::cout << "Kernel: output[i] = max(0, input[i] * weights[i]) "
+                 "(scalar SSE, W^X code page)\n\n";
+
     try {
-        AIInferenceEngine engine(16, 16);
-        std::vector<float> trained_weights(16, 0.50f);
-        std::cout << "[*] Compiling hardware-level AVX-512 kernels via JIT...\n";
-        engine.load_trained_model(trained_weights);
-        std::cout << "[+] JIT Memory Protection Enabled (W^X Paradigm Active).\n\n";
-        std::vector<float> network_packet = { 2.0f, -0.5f, 4.0f, 1.5f, 0.0f, 8.2f, -1.1f, 3.0f, 0.5f, 1.2f, 6.0f, -2.0f, 1.1f, 0.0f, 10.5f, 5.0f };
-        std::cout << "[*] Executing real-time inference directly on CPU registers...\n";
-        auto start = std::chrono::high_resolution_clock::now();
-        std::vector<float> results = engine.execute_inference(network_packet);
-        auto end = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-        std::cout << "[+] Process Optimized Successfully.\n";
-        std::cout << "[+] Real Latency Performance: " << duration << " Microseconds.\n\n";
-        std::cout << "--- Real Classification Output Vectors (Bare-Metal Yield) ---\n";
-        for (int i = 0; i < 16; ++i) {
-            std::cout << std::fixed << std::setprecision(4) << results[i] << "  ";
-            if ((i + 1) % 4 == 0) std::cout << "\n";
+        const std::vector<float> input = {2.0f, -0.5f, 4.0f, 1.5f, 0.0f, 8.2f,
+                                          -1.1f, 3.0f, 0.5f, 1.2f, 6.0f, -2.0f,
+                                          1.1f, 0.0f, 10.5f, 5.0f};
+        const std::vector<float> weights(input.size(), 0.5f);
+
+        ReluMultiplyEngine engine(input.size());
+        engine.load_weights(weights);
+        const std::vector<float> output = engine.run(input);
+        const std::vector<float> expected =
+            relu_multiply_reference(input, weights);
+
+        std::cout << std::fixed << std::setprecision(4);
+        std::cout << "input    weights  output\n";
+        bool match = true;
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            std::cout << std::setw(7) << input[i] << "  " << std::setw(7)
+                      << weights[i] << "  " << std::setw(7) << output[i]
+                      << "\n";
+            if (output[i] != expected[i]) {
+                match = false;
+            }
         }
-        std::cout << "------------------------------------------------------------\n";
+        std::cout << "\nJIT output matches C++ reference: "
+                  << (match ? "yes" : "NO") << "\n";
+        return match ? 0 : 1;
     } catch (const std::exception& error) {
-        std::cerr << "[-] RUNTIME FATAL: " << error.what() << "\n";
+        std::cerr << "error: " << error.what() << "\n";
         return 1;
     }
-    return 0;
 }
