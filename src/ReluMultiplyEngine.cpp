@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "CpuFeatures.hpp"
 #include "KernelEmitter.hpp"
 #include "WeightObfuscation.hpp"
 
@@ -12,8 +13,16 @@ using KernelFn = void (*)(const float* input, const float* weights,
                           float* output, std::int64_t size);
 }  // namespace
 
-ReluMultiplyEngine::ReluMultiplyEngine(std::size_t dimension)
-    : dimension_(dimension), code_page_(4096) {
+ReluMultiplyEngine::ReluMultiplyEngine(std::size_t dimension,
+                                       KernelSelection selection)
+    : dimension_(dimension),
+      selection_(selection),
+      kernel_path_(selection == KernelSelection::Avx2 ||
+                           (selection == KernelSelection::Auto &&
+                            cpu_supports_avx2())
+                       ? KernelPath::Avx2
+                       : KernelPath::ScalarSse),
+      code_page_(4096) {
     if (dimension_ == 0 || dimension_ > kMaxDimension) {
         throw std::invalid_argument(
             "ReluMultiplyEngine: dimension must be in [1, 2^26]");
@@ -30,10 +39,17 @@ void ReluMultiplyEngine::load_weights(const std::vector<float>& weights) {
         throw std::invalid_argument(
             "ReluMultiplyEngine: weights size must equal the dimension");
     }
+    if (selection_ == KernelSelection::Avx2 && !cpu_supports_avx2()) {
+        throw std::runtime_error(
+            "ReluMultiplyEngine: AVX2 kernel forced, but this CPU/OS "
+            "does not support AVX2 with YMM state enabled");
+    }
     obfuscated_weights_ = weights;
     WeightObfuscation::xor_in_place(obfuscated_weights_);
 
-    code_page_.write(KernelEmitter::emit_relu_multiply_kernel());
+    code_page_.write(kernel_path_ == KernelPath::Avx2
+                         ? KernelEmitter::emit_relu_multiply_kernel_avx2()
+                         : KernelEmitter::emit_relu_multiply_kernel());
     code_page_.make_executable();
     loaded_ = true;
 }

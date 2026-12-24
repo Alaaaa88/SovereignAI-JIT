@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "CpuFeatures.hpp"
 #include "JITMemoryManager.hpp"
 #include "KernelEmitter.hpp"
 #include "ReluMultiplyEngine.hpp"
@@ -41,8 +42,9 @@ bool throws(Fn&& fn) {
 // IEEE-754 single precision, so results must match bit for bit on
 // non-NaN inputs; -0.0 == 0.0 compares equal).
 bool matches_reference(const std::vector<float>& input,
-                       const std::vector<float>& weights) {
-    ReluMultiplyEngine engine(input.size());
+                       const std::vector<float>& weights,
+                       KernelSelection selection = KernelSelection::Auto) {
+    ReluMultiplyEngine engine(input.size(), selection);
     engine.load_weights(weights);
     const std::vector<float> got = engine.run(input);
     const std::vector<float> want = relu_multiply_reference(input, weights);
@@ -115,6 +117,84 @@ int main() {
         check(code[10] == 0x7D && code[11] == 0x1B, "forward jump offset");
         // jmp at offset 37, operand 38 -> target 7 (loop start): rel8 = -32
         check(code[37] == 0xEB && code[38] == 0xE0, "backward jump offset");
+    }
+
+
+    // --- AVX2 kernel path (guarded: skipped where unsupported) ---
+    // Exact equality is required, same as the scalar path: vmulps and
+    // vmaxps are IEEE-754 single precision per lane, so every lane must
+    // match the C++ reference bit for bit on non-NaN inputs.
+    if (cpu_supports_avx2()) {
+        std::printf("[INFO] CPU/OS reports AVX2 support; running AVX2 tests\n");
+        // Sizes around the 8-wide boundary exercise the vector loop,
+        // the scalar tail, and the transition between them.
+        std::mt19937 rng(1234);
+        std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+        for (const std::size_t size :
+             {1u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 31u, 1000u, 100003u}) {
+            std::vector<float> input(size), weights(size);
+            for (auto& v : input) v = dist(rng);
+            for (auto& v : weights) v = dist(rng);
+            char name[80];
+            std::snprintf(name, sizeof(name),
+                          "AVX2 random size %zu matches reference exactly",
+                          size);
+            check(matches_reference(input, weights, KernelSelection::Avx2),
+                  name);
+        }
+        check(matches_reference({1e18f, -1e18f, 1e-18f, -0.0f, 0.0f, 2.0f,
+                                 -2.0f, 3.0f, -3.0f},
+                                {1e18f, 1e18f, 1e18f, 3.0f, 3.0f, -1.0f,
+                                 -1.0f, 0.25f, -0.25f},
+                                KernelSelection::Avx2),
+              "AVX2 extremes/zeros/negative weights (vector + tail)");
+        {
+            ReluMultiplyEngine engine(16, KernelSelection::Avx2);
+            engine.load_weights(std::vector<float>(16, 0.5f));
+            check(engine.kernel_path() == KernelPath::Avx2,
+                  "forced AVX2 selection reports AVX2 path");
+            ReluMultiplyEngine automatic(16);
+            automatic.load_weights(std::vector<float>(16, 0.5f));
+            check(automatic.kernel_path() == KernelPath::Avx2,
+                  "Auto dispatch picks AVX2 where supported");
+        }
+        // Emitted-byte sanity: VEX prefixes present, vzeroupper before
+        // the epilogue, and the kernel is larger than the scalar one.
+        const auto avx2 = KernelEmitter::emit_relu_multiply_kernel_avx2();
+        const auto scalar = KernelEmitter::emit_relu_multiply_kernel();
+        check(avx2.size() > scalar.size(), "AVX2 kernel larger than scalar");
+        check(avx2[7] == 0xC5 && avx2[8] == 0xEC,
+              "AVX2 kernel starts vector setup with vxorps VEX prefix");
+        const std::size_t n = avx2.size();
+        check(avx2[n - 5] == 0xC5 && avx2[n - 4] == 0xF8 &&
+                  avx2[n - 3] == 0x77 && avx2[n - 2] == 0x5D &&
+                  avx2[n - 1] == 0xC3,
+              "AVX2 kernel ends vzeroupper, pop rbp, ret");
+    } else {
+        std::printf("[SKIP] CPU/OS does not report AVX2 support; "
+                    "AVX2 execution tests skipped\n");
+        ReluMultiplyEngine automatic(16);
+        automatic.load_weights(std::vector<float>(16, 0.5f));
+        check(automatic.kernel_path() == KernelPath::ScalarSse,
+              "Auto dispatch falls back to scalar without AVX2");
+        check(throws<std::runtime_error>([] {
+                  ReluMultiplyEngine forced(4, KernelSelection::Avx2);
+                  forced.load_weights({1.0f, 1.0f, 1.0f, 1.0f});
+              }),
+              "forcing AVX2 without support throws");
+    }
+
+    // The scalar path must keep working when forced, on any machine.
+    check(matches_reference({2.0f, -1.0f, 3.0f, -4.0f, 5.0f, -6.0f, 7.0f,
+                             -8.0f, 9.0f},
+                            std::vector<float>(9, 0.5f),
+                            KernelSelection::ScalarSse),
+          "forced scalar SSE path matches reference");
+    {
+        ReluMultiplyEngine engine(4, KernelSelection::ScalarSse);
+        engine.load_weights({1.0f, 1.0f, 1.0f, 1.0f});
+        check(engine.kernel_path() == KernelPath::ScalarSse,
+              "forced scalar selection reports scalar path");
     }
 
     // --- W^X state machine ---

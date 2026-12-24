@@ -5,12 +5,13 @@
 
 #include "ReluMultiplyEngine.hpp"
 
-// Demo: emits a scalar SSE kernel at runtime into a W^X page and checks
-// its output against the plain C++ reference.
+// Demo: emits a ReLU-multiply kernel at runtime into a W^X page (AVX2
+// where the CPU/OS supports it, scalar SSE otherwise) and checks its
+// output against the plain C++ reference.
 int main() {
     std::cout << "SovereignAI-JIT — experimental x86-64 JIT kernel emitter\n";
     std::cout << "Kernel: output[i] = max(0, input[i] * weights[i]) "
-                 "(scalar SSE, W^X code page)\n\n";
+                 "(W^X code page)\n";
 
     try {
         const std::vector<float> input = {2.0f, -0.5f, 4.0f, 1.5f, 0.0f, 8.2f,
@@ -20,6 +21,11 @@ int main() {
 
         ReluMultiplyEngine engine(input.size());
         engine.load_weights(weights);
+        std::cout << "Kernel path selected by CPUID dispatch: "
+                  << (engine.kernel_path() == KernelPath::Avx2
+                          ? "AVX2 (8 floats/iteration + scalar tail)"
+                          : "scalar SSE (1 float/iteration)")
+                  << "\n\n";
         const std::vector<float> output = engine.run(input);
         const std::vector<float> expected =
             relu_multiply_reference(input, weights);

@@ -1,10 +1,10 @@
 # SovereignAI-JIT
 
-**Experimental x86-64 JIT kernel emitter with W^X memory management — emits a scalar SSE ReLU-multiply kernel at runtime.**
+**Experimental x86-64 JIT kernel emitter with W^X memory management — emits a ReLU-multiply kernel at runtime, AVX2 (8 floats/iteration) where the CPU and OS support it, scalar SSE otherwise.**
 
 I study Business Systems and work on application security, so I keep coming back to one question from both sides: how is a system actually built, and where can it break? This project is my hands-on study of one small piece of that — how a JIT compiler turns an operation into raw machine code at runtime, and how to do it without ever having a memory page that is both writable and executable.
 
-It emits exactly one kernel, hand-encoded byte by byte:
+It emits one kernel in two hand-encoded variants (AVX2 and scalar SSE), selected at runtime by CPUID dispatch:
 
 ```cpp
 void kernel(const float* input, const float* weights,
@@ -28,10 +28,10 @@ flowchart LR
     D --> F[output vector]
 ```
 
-1. **KernelEmitter** builds the 41-byte kernel (walkthrough below). Jump offsets are computed and patched from label positions, not hardcoded.
+1. **KernelEmitter** builds the kernel bytes: a 96-byte AVX2 variant (8 floats/iteration plus a scalar tail) and the 41-byte scalar SSE variant (walkthrough below). Jump offsets are computed and patched from label positions, not hardcoded.
 2. **JITMemoryManager** owns an anonymous `mmap` page with an explicit state machine: `Empty → Written → Executable`. The page starts read/write, flips to read/execute via `mprotect`, and can never be written through the manager again. This is the user-space half of the same W^X idea my [aegis-sentinel-wx](https://github.com/Alaaaa88/aegis-sentinel-wx) project enforces from the kernel with eBPF LSM: one project writes JIT code responsibly, the other denies processes that try to make pages writable+executable.
-3. **ReluMultiplyEngine** validates dimensions, stores weights XOR-obfuscated (see Limitations — obfuscation, not encryption), seals the code page once, and runs the kernel.
-4. **Tests** compare the JIT output against a plain C++ reference exactly, across sizes 1 to 100,000, negative/zero/extreme values, plus W^X state-machine and validation checks.
+3. **ReluMultiplyEngine** validates dimensions, stores weights XOR-obfuscated (see Limitations — obfuscation, not encryption), seals the code page once, and runs the kernel. Dispatch happens in `load_weights()`: the AVX2 kernel is emitted only when `cpu_supports_avx2()` confirms CPUID AVX + OSXSAVE, XCR0 XMM/YMM state enabled by the OS, and the CPUID leaf-7 AVX2 bit — checking the AVX2 bit alone would fault on a machine whose OS has not enabled YMM state. Otherwise the scalar kernel is emitted. Tests can force either path; forcing AVX2 without support throws instead of emitting code that would fault.
+4. **Tests** compare the JIT output against a plain C++ reference exactly (bit for bit on non-NaN inputs), across sizes 1 to 100,003 — including the sizes around the 8-wide vector boundary (7, 8, 9, 15, 16, 17) that exercise the scalar tail — plus negative/zero/extreme values, W^X state-machine and validation checks. That is 50 checks on an AVX2 machine; the AVX2 execution checks are skipped, not faked, where AVX2 is unsupported.
 
 ## The emitted kernel, byte by byte
 
@@ -54,7 +54,21 @@ Arguments follow the System V AMD64 convention: `rdi`=input, `rsi`=weights, `rdx
 | 39 | `5D` | `pop rbp` | epilogue |
 | 40 | `C3` | `ret` | |
 
-Scalar SSE only — one float per iteration, no AVX/AVX-512. A compiler would vectorize this loop better than my hand-written version; writing it by hand is how I learned what the compiler is doing.
+That table is the scalar variant. The AVX2 variant keeps the same structure and adds a vector loop in front of the same scalar tail:
+
+| Instruction | Meaning |
+|---|---|
+| `vxorps ymm2, ymm2, ymm2` | ymm2 = 0.0f in all eight lanes |
+| `mov r8, rcx` / `sub r8, rax` / `cmp r8, 8` / `jl tail` | vector loop runs only while ≥ 8 elements remain (remaining-count comparison, so it cannot overflow and size < 8 falls straight to the tail) |
+| `vmovups ymm0, [rdi+rax*4]` | load 8 inputs — unaligned, because the caller's vectors carry no 32-byte alignment guarantee (`vmovaps` would fault) |
+| `vmulps ymm0, ymm0, [rsi+rax*4]` | × 8 weights |
+| `vmaxps ymm0, ymm0, ymm2` | ReLU, 8 lanes |
+| `vmovups [rdx+rax*4], ymm0` | store 8 outputs |
+| `add rax, 8` / `jmp vector_loop` | |
+| scalar tail (`movss`/`mulss`/`maxss` against xmm2) | the remaining 0–7 elements |
+| `vzeroupper` / `pop rbp` / `ret` | clear upper YMM state before returning, avoiding AVX/SSE transition penalties for the caller |
+
+No AVX-512 is emitted by either variant. A compiler would still likely vectorize this loop better than my hand-written version (unrolling, FMA where applicable, scheduling); writing it by hand is how I learned what the compiler is doing, and I make no performance claims for either variant — there is no benchmark in this repo.
 
 ## Build and run
 
@@ -67,11 +81,12 @@ ctest --test-dir build --output-on-failure
 ./build/sovereignai-jit
 ```
 
-Real output:
+Real output (on an AVX2 machine; on a machine without AVX2 the dispatch line reports the scalar SSE path and the numbers are the same):
 
 ```text
 SovereignAI-JIT — experimental x86-64 JIT kernel emitter
-Kernel: output[i] = max(0, input[i] * weights[i]) (scalar SSE, W^X code page)
+Kernel: output[i] = max(0, input[i] * weights[i]) (W^X code page)
+Kernel path selected by CPUID dispatch: AVX2 (8 floats/iteration + scalar tail)
 
 input    weights  output
  2.0000   0.5000   1.0000
@@ -105,15 +120,14 @@ ctest --test-dir build-san --output-on-failure
 ## Limitations — stated plainly
 
 - **Linux x86-64 only.** The emitted bytes and the `mmap`/`mprotect` code assume both; CMake refuses other platforms.
-- **Scalar SSE.** One float per iteration. No SIMD width, no unrolling — this will not beat a compiler-vectorized loop, and I make no performance claims for it.
+- **AVX2 where supported, scalar SSE otherwise.** The AVX2 path is 8 floats/iteration with a scalar tail, no unrolling and no FMA; the fallback is 1 float/iteration. Neither is claimed to beat a compiler-vectorized loop, and there is no benchmark here to suggest otherwise.
 - **Weight "protection" is XOR obfuscation, not encryption.** The key is a fixed byte in the binary and a plaintext copy exists while the kernel runs. It only keeps stored bytes from looking like floats in a casual dump. Real confidentiality would need real cryptography and key management.
 - **One kernel, loaded once.** The code page is sealed after the first load by design (W^X), so weights/dimension are fixed per engine instance.
-- **NaN behavior** follows `maxss` semantics and is not tested against the reference.
+- **NaN behavior** follows `maxss`/`vmaxps` semantics and is not tested against the reference.
 - Research/learning prototype, not audited, not for production use.
 
 ## Roadmap
 
-- AVX2 kernel (8 floats/iteration) with CPUID dispatch and a scalar tail, tested against the same reference
 - A real small MLP forward pass (matvec + bias + ReLU) built from emitted kernels
 - Honest benchmarks vs compiler-auto-vectorized C++ with published methodology
 - Dual-mapping W^X (separate RW and RX views) as used by production JITs
@@ -121,7 +135,7 @@ ctest --test-dir build-san --output-on-failure
 ## Project layout
 
 ```text
-include/   KernelEmitter, JITMemoryManager, WeightObfuscation, ReluMultiplyEngine
+include/   KernelEmitter, CpuFeatures, JITMemoryManager, WeightObfuscation, ReluMultiplyEngine
 src/       implementations + main.cpp demo
 tests/     reference-comparison and state-machine tests (CTest)
 ```

@@ -16,14 +16,16 @@ option(SOVEREIGN_JIT_SANITIZE "Build with AddressSanitizer + UBSan" OFF)
 
 add_library(sovereign_jit_core
     src/KernelEmitter.cpp
+    src/CpuFeatures.cpp
     src/JITMemoryManager.cpp
     src/WeightObfuscation.cpp
     src/ReluMultiplyEngine.cpp
 )
 target_include_directories(sovereign_jit_core PUBLIC include)
 
-# No -mavx* flags: the emitted kernel is scalar SSE, and the host code
-# needs no special instruction set.
+# No -mavx* flags: AVX2 appears only in the hand-emitted kernel bytes,
+# dispatched at runtime via CPUID, so the host code itself runs on any
+# x86-64 CPU.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(sovereign_jit_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()

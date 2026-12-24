@@ -17,13 +17,24 @@
 //
 // Lifecycle: construct with a dimension, load_weights() once (this emits
 // the kernel and flips its page to RX), then run() any number of times.
+//
+// Kernel dispatch: by default (KernelSelection::Auto) load_weights()
+// emits the AVX2 kernel when cpu_supports_avx2() reports that the CPU
+// and OS support it, and the scalar SSE kernel otherwise. The scalar
+// and AVX2 selections exist so tests can force each path; forcing AVX2
+// on a machine without support throws instead of emitting code that
+// would fault.
+enum class KernelSelection { Auto, ScalarSse, Avx2 };
+enum class KernelPath { ScalarSse, Avx2 };
 class ReluMultiplyEngine {
 public:
     // Upper bound on the dimension, so size arithmetic and the int64
     // kernel argument stay obviously safe.
     static constexpr std::size_t kMaxDimension = std::size_t{1} << 26;
 
-    explicit ReluMultiplyEngine(std::size_t dimension);
+    explicit ReluMultiplyEngine(
+        std::size_t dimension,
+        KernelSelection selection = KernelSelection::Auto);
 
     ReluMultiplyEngine(const ReluMultiplyEngine&) = delete;
     ReluMultiplyEngine& operator=(const ReluMultiplyEngine&) = delete;
@@ -40,9 +51,15 @@ public:
 
     std::size_t dimension() const { return dimension_; }
     bool loaded() const { return loaded_; }
+    // Which kernel load_weights() emitted. Meaningful once loaded();
+    // before that it reports the path Auto would pick on this machine
+    // (or the forced selection).
+    KernelPath kernel_path() const { return kernel_path_; }
 
 private:
     std::size_t dimension_;
+    KernelSelection selection_;
+    KernelPath kernel_path_;
     JITMemoryManager code_page_;
     std::vector<float> obfuscated_weights_;
     bool loaded_ = false;
